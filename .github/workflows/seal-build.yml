@@ -1,0 +1,263 @@
+# Build and test Apache Tomcat with Ant, the way the project itself does
+# (BUILDING.txt sections 2-7): the release toolchain recorded in
+# build.properties.release (Temurin 22.0.1+8, Ant 1.10.14) builds the
+# embedded jars, and `ant test-nio` / `ant test-nio2` run the JUnit suite
+# against both connector implementations. The suite is sharded by package
+# so each job stays well inside the runner time budget.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Test classes (simple or fully-qualified names, space- or comma-separated) to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "22.0.1+8"
+  ANT_VERSION: "1.10.14"
+  OPENSSL_VERSION: "3.0.13"
+  TCNATIVE_VERSION: "2.0.7"
+
+jobs:
+  build:
+    name: Build embedded jars
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+          cache-dependency-path: build.properties.default
+
+      - name: Cache Ant
+        id: cache-ant
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-ant-${{ env.ANT_VERSION }}
+          key: ant-${{ runner.os }}-${{ env.ANT_VERSION }}
+
+      - name: Install Ant
+        if: steps.cache-ant.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C "$HOME"
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ hashFiles('build.properties.default') }}
+
+      - name: Configure release build
+        run: |
+          echo "$HOME/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          # setup-java's maven cache saves ~/.m2/repository; Ant never creates it.
+          mkdir -p ~/.m2/repository
+          # Release builds use build.properties.release (fixed build timestamp,
+          # empty version suffix); signing is not available here.
+          cp build.properties.release build.properties
+          cat >> build.properties <<'EOF'
+          do.codesigning=false
+          execute.validate=false
+          EOF
+
+      - name: Build
+        run: |
+          ant -version
+          java -version
+          ant embed-jars
+          mkdir -p seal-dist
+          cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-10.1.26.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core
+          path: seal-dist/tomcat-embed-core-10.1.26.jar
+          if-no-files-found: error
+
+  test:
+    name: Test ${{ matrix.protocol }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [nio, nio2]
+        shard: ${{ fromJSON(inputs.test-filter == '' && '["catalina","tomcat","other"]' || '["filtered"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+          cache-dependency-path: build.properties.default
+
+      - name: Cache Ant
+        id: cache-ant
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-ant-${{ env.ANT_VERSION }}
+          key: ant-${{ runner.os }}-${{ env.ANT_VERSION }}
+
+      - name: Install Ant
+        if: steps.cache-ant.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C "$HOME"
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ hashFiles('build.properties.default') }}
+
+      # The OpenSSL cipher tests compare Tomcat's cipher parser with the output
+      # of `openssl ciphers`. Use an unmodified build of the OpenSSL version the
+      # project pins (tomcat-native-openssl.version in build.properties.default)
+      # rather than the distro binary, whose patched default security level
+      # filters the cipher lists.
+      - name: Cache OpenSSL
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: ~/openssl-${{ env.OPENSSL_VERSION }}
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ env.OPENSSL_VERSION }}
+
+      - name: Build OpenSSL
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/openssl-src
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" | tar -xz -C /tmp/openssl-src
+          cd "/tmp/openssl-src/openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="$HOME/openssl-${OPENSSL_VERSION}" --libdir=lib no-shared
+          make -j"$(nproc)" > /dev/null
+          make install_sw > /dev/null
+          "$HOME/openssl-${OPENSSL_VERSION}/bin/openssl" version
+
+      # The [OpenSSL] test variants and TestAprLifecycleListener need the
+      # Tomcat Native library (BUILDING.txt 7.1, test.apr.loc); build the
+      # version the project pins (tomcat-native.version) from its source release.
+      - name: Install APR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libapr1-dev libssl-dev
+
+      - name: Cache Tomcat Native
+        id: cache-tcnative
+        uses: actions/cache@v4
+        with:
+          path: ~/tomcat-native-${{ env.TCNATIVE_VERSION }}
+          key: tcnative-${{ runner.os }}-${{ runner.arch }}-${{ env.TCNATIVE_VERSION }}-java${{ env.JAVA_VERSION }}
+
+      - name: Build Tomcat Native
+        if: steps.cache-tcnative.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/tcnative-src
+          curl -fsSL "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz" | tar -xz -C /tmp/tcnative-src
+          cd "/tmp/tcnative-src/tomcat-native-${TCNATIVE_VERSION}-src/native"
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl=/usr --prefix="$HOME/tomcat-native-${TCNATIVE_VERSION}" > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+          ls -l "$HOME/tomcat-native-${TCNATIVE_VERSION}/lib"
+
+      - name: Configure test build
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          echo "$HOME/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          # setup-java's maven cache saves ~/.m2/repository; Ant never creates it.
+          mkdir -p ~/.m2/repository
+          {
+            echo "execute.validate=false"
+            echo "test.verbose=false"
+            echo "test.threads=2"
+            echo "test.openssl.path=$HOME/openssl-${OPENSSL_VERSION}/bin/openssl"
+            echo "test.apr.loc=$HOME/tomcat-native-${TCNATIVE_VERSION}/lib"
+          } > build.properties
+          case "$SHARD" in
+            catalina) echo "test.name=org/apache/catalina/**/Test*.java" >> build.properties ;;
+            tomcat)   echo "test.name=org/apache/tomcat/**/Test*.java" >> build.properties ;;
+            other)    echo "test.exclude=org/apache/catalina/**,org/apache/tomcat/**" >> build.properties ;;
+            filtered)
+              patterns=""
+              IFS=', ' read -ra items <<< "$TEST_FILTER"
+              for item in "${items[@]}"; do
+                item="$(echo "$item" | xargs)"
+                [ -z "$item" ] && continue
+                case "$item" in
+                  *.*) p="$(echo "$item" | tr '.' '/').java" ;;
+                  *)   p="**/${item}.java" ;;
+                esac
+                patterns="${patterns:+$patterns,}$p"
+              done
+              echo "test.name=$patterns" >> build.properties ;;
+          esac
+          cat build.properties
+
+      - name: Test (${{ matrix.protocol }})
+        run: |
+          java -version
+          ant test-${{ matrix.protocol }} test-status
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - output/build/logs <<'EOF'
+          import glob, os, re, sys
+          from collections import defaultdict
+          logdir = sys.argv[1]
+          totals = [0, 0, 0, 0]
+          suites = 0
+          skipped = defaultdict(list)
+          failed = []
+          # Assumptions upstream wrote without a message, explained from the test source.
+          known = {
+              "TestMessageBytesPerformance.testConversionPerformance":
+                  "Assume.assumeFalse(JreCompat.isJre16Available()) - by design: the ISO-8859-1 "
+                  "conversion it benchmarks is already optimised by the JRE on Java 16+",
+          }
+          head = re.compile(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)")
+          for path in sorted(glob.glob(os.path.join(logdir, "TEST-*.txt"))):
+              suite = os.path.basename(path)[5:].rsplit(".", 2)[0]
+              lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+              current = None
+              for i, line in enumerate(lines):
+                  m = head.search(line)
+                  if m and current is None and i < 5:
+                      suites += 1
+                      for k in range(4):
+                          totals[k] += int(m.group(k + 1))
+                  if line.startswith("Testcase: "):
+                      current = line[len("Testcase: "):].split(" took ")[0]
+                  elif line.startswith("\tSKIPPED"):
+                      reason = line[len("\tSKIPPED"):].lstrip(": ").strip() or "no message (@Ignore or assumption without message)"
+                      for key, why in known.items():
+                          if f"{suite}.{current}".endswith(key):
+                              reason = why
+                      skipped[reason].append(f"{suite}.{current}")
+                  elif line.startswith("\tFAILED") or line.startswith("\tCaused an ERROR"):
+                      failed.append(f"{suite}.{current}")
+          run, fail, err, skip = totals
+          print("=" * 70)
+          if skipped:
+              print("Skipped tests by reason:")
+              for reason, tests in sorted(skipped.items()):
+                  print(f"  [{len(tests)}] {reason[:200]}: {', '.join(sorted(set(tests)))}")
+          if failed:
+              print("Failed tests:")
+              for t in failed:
+                  print(f"  {t}")
+          print(f"TEST SUMMARY: {suites} suites, tests run: {run}, passed: {run - fail - err - skip}, "
+                f"failures: {fail}, errors: {err}, skipped: {skip}")
+          print("=" * 70)
+          EOF
